@@ -118,9 +118,32 @@ export function AdminDashboard() {
   const [adminPassword, setAdminPassword] = useState("");
   const [authError, setAuthError] = useState("");
 
-  // Data & UI State
-  const [registrations, setRegistrations] = useState<Registration[]>([]);
-  const [loading, setLoading] = useState(false);
+  // Data & UI State with Instant Session-Cache Hydration
+  const [registrations, setRegistrations] = useState<Registration[]>(() => {
+    if (typeof window !== "undefined") {
+      try {
+        const cached = sessionStorage.getItem("vtu_admin_registrations_cache");
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        }
+      } catch {}
+    }
+    return [];
+  });
+  const [loading, setLoading] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      try {
+        const cached = sessionStorage.getItem("vtu_admin_registrations_cache");
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) return false;
+        }
+      } catch {}
+    }
+    return true;
+  });
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("All");
   const [courseFilter, setCourseFilter] = useState<string>("All");
@@ -165,6 +188,29 @@ export function AdminDashboard() {
         }
       } catch (err) {
         console.warn("Failed to load full document previews:", err);
+      }
+    }
+  };
+
+  // Open Editing Drawer with on-demand document loading so no files are lost
+  const openEditApp = async (app: Registration) => {
+    setEditingApp(app);
+
+    // If documents are not already loaded in memory, fetch on-demand for this single row
+    if (!app.passport_photo_url && !app.aadhaar_card_url) {
+      try {
+        const { data, error } = await supabase
+          .from("vtu_minority_registrations")
+          .select("passport_photo_url, aadhaar_card_url, caste_income_cert_url, highest_qualification_cert_url")
+          .eq("id", app.id)
+          .maybeSingle();
+
+        if (!error && data) {
+          setEditingApp((prev) => (prev && prev.id === app.id ? { ...prev, ...(data as object) } : prev));
+          setRegistrations((prev) => prev.map((r) => (r.id === app.id ? { ...r, ...(data as object) } : r)));
+        }
+      } catch (err) {
+        console.warn("Failed to load full document previews for edit:", err);
       }
     }
   };
@@ -217,62 +263,100 @@ export function AdminDashboard() {
 
   const handleLogout = () => {
     sessionStorage.removeItem("vtu_admin_auth");
+    sessionStorage.removeItem("vtu_admin_registrations_cache");
+    setRegistrations([]);
     setIsAuthenticated(false);
   };
 
   const [fetchError, setFetchError] = useState("");
 
-  // Fetch registrations from Supabase with resilient chunked query (bypasses 1000 limit) + detail loading
+  // Fetch registrations from Supabase with high-performance progressive parallel chunking (metadata only)
   const fetchRegistrations = async () => {
-    setLoading(true);
+    // Only show full loading spinner if we don't already have data in memory/cache
+    setRegistrations((current) => {
+      if (current.length === 0) {
+        setLoading(true);
+      }
+      return current;
+    });
+    setIsRefreshing(true);
     setFetchError("");
     try {
       const CHUNK_SIZE = 1000;
+      const metadataCols =
+        "id, reference_no, full_name, father_name, mother_name, gender, date_of_birth, religion, specially_abled, aadhaar_number, email, phone, alt_phone, address, district, taluk, pincode, qualification, year_of_passing, course, preferred_centre, employment_status, family_income, heard_from, remarks, status, status_reason, created_at";
 
-      // Helper to fetch all records in chunks of 1000 (bypassing PostgREST default max-rows limit)
-      const fetchAllInChunks = async (columns: string): Promise<any[]> => {
-        let records: any[] = [];
-        let from = 0;
+      // Step 1: Fetch first chunk (0-999) + exact total count in a single request
+      const { data: firstChunk, error: firstErr, count } = await supabase
+        .from("vtu_minority_registrations")
+        .select(metadataCols, { count: "exact" })
+        .order("created_at", { ascending: false })
+        .range(0, CHUNK_SIZE - 1);
+
+      if (firstErr) {
+        throw firstErr;
+      }
+
+      let allData: any[] = firstChunk || [];
+
+      // PROGRESSIVE RENDER: Render the first 1000 records immediately so user sees Page 1 & cards in ~0.5s!
+      if (firstChunk && firstChunk.length > 0) {
+        const initialNormalized = firstChunk.map((item: any, idx: number) => ({
+          ...item,
+          status: item.status || "Pending",
+          status_reason: item.status_reason || null,
+          reference_no:
+            item.reference_no ||
+            `VTU${new Date(item.created_at || Date.now()).getFullYear()}MSD${String((count || 1000) - idx).padStart(3, "0")}`,
+        }));
+        setRegistrations((prev) => (prev.length === 0 ? (initialNormalized as Registration[]) : prev));
+        setLoading(false);
+      }
+
+      // Step 2: If total rows exceed 1000, fetch remaining chunks in parallel
+      if (count && count > CHUNK_SIZE) {
+        const ranges: [number, number][] = [];
+        for (let from = CHUNK_SIZE; from < count; from += CHUNK_SIZE) {
+          ranges.push([from, Math.min(from + CHUNK_SIZE - 1, count - 1)]);
+        }
+
+        const remainingResults = await Promise.all(
+          ranges.map(async ([from, to]) => {
+            const { data, error } = await supabase
+              .from("vtu_minority_registrations")
+              .select(metadataCols)
+              .order("created_at", { ascending: false })
+              .range(from, to);
+
+            if (error) throw error;
+            return data || [];
+          })
+        );
+
+        for (const chunk of remainingResults) {
+          allData = allData.concat(chunk);
+        }
+      } else if (!count && firstChunk && firstChunk.length === CHUNK_SIZE) {
+        // Fallback if count header is omitted by proxy
+        let from = CHUNK_SIZE;
         let hasMore = true;
-
         while (hasMore) {
           const to = from + CHUNK_SIZE - 1;
           const { data, error } = await supabase
             .from("vtu_minority_registrations")
-            .select(columns)
+            .select(metadataCols)
             .order("created_at", { ascending: false })
             .range(from, to);
 
-          if (error) {
-            throw error;
-          }
-
+          if (error) throw error;
           if (data && data.length > 0) {
-            records = records.concat(data);
-            if (data.length < CHUNK_SIZE) {
-              hasMore = false;
-            } else {
-              from += CHUNK_SIZE;
-            }
+            allData = allData.concat(data);
+            if (data.length < CHUNK_SIZE) hasMore = false;
+            else from += CHUNK_SIZE;
           } else {
             hasMore = false;
           }
         }
-
-        return records;
-      };
-
-      let allData: any[] = [];
-      try {
-        // Attempt full columns query in chunks
-        allData = await fetchAllInChunks("*");
-      } catch (err: any) {
-        console.warn("Full fetch failed, attempting lightweight fetch:", err);
-        // Fallback: If statement timeout occurs due to large base64 document payloads,
-        // fetch metadata first so the dashboard table loads instantly
-        const lightCols =
-          "id, reference_no, full_name, father_name, mother_name, gender, date_of_birth, religion, specially_abled, aadhaar_number, email, phone, alt_phone, address, district, taluk, pincode, qualification, year_of_passing, course, preferred_centre, employment_status, family_income, heard_from, remarks, status, status_reason, created_at";
-        allData = await fetchAllInChunks(lightCols);
       }
 
       const normalized = allData.map((item: any, idx: number) => ({
@@ -284,11 +368,17 @@ export function AdminDashboard() {
           `VTU${new Date(item.created_at || Date.now()).getFullYear()}MSD${String(allData.length - idx).padStart(3, "0")}`,
       }));
       setRegistrations(normalized as Registration[]);
+      try {
+        sessionStorage.setItem("vtu_admin_registrations_cache", JSON.stringify(normalized));
+      } catch {
+        // Ignore session storage quota if full
+      }
     } catch (err: any) {
       console.error("Fetch error:", err);
       setFetchError(err.message || "Failed to fetch registrations. Check Supabase RLS policies & network connection.");
     } finally {
       setLoading(false);
+      setIsRefreshing(false);
     }
   };
 
@@ -907,7 +997,13 @@ export function AdminDashboard() {
             </div>
             <div>
               <p className="text-[11px] font-medium text-slate-500">Total</p>
-              <p className="text-xl font-bold text-slate-900">{stats.total}</p>
+              <p className="text-xl font-bold text-slate-900">
+                {loading && registrations.length === 0 ? (
+                  <span className="inline-block w-10 h-6 bg-slate-200 animate-pulse rounded" />
+                ) : (
+                  stats.total
+                )}
+              </p>
             </div>
           </div>
 
@@ -917,7 +1013,13 @@ export function AdminDashboard() {
             </div>
             <div>
               <p className="text-[11px] font-medium text-slate-500">Pending Review</p>
-              <p className="text-xl font-bold text-amber-600">{stats.pendingReview}</p>
+              <p className="text-xl font-bold text-amber-600">
+                {loading && registrations.length === 0 ? (
+                  <span className="inline-block w-10 h-6 bg-amber-100 animate-pulse rounded" />
+                ) : (
+                  stats.pendingReview
+                )}
+              </p>
             </div>
           </div>
 
@@ -927,7 +1029,13 @@ export function AdminDashboard() {
             </div>
             <div>
               <p className="text-[11px] font-medium text-slate-500">Pending Docs</p>
-              <p className="text-xl font-bold text-orange-600">{stats.pendingDocs}</p>
+              <p className="text-xl font-bold text-orange-600">
+                {loading && registrations.length === 0 ? (
+                  <span className="inline-block w-10 h-6 bg-orange-100 animate-pulse rounded" />
+                ) : (
+                  stats.pendingDocs
+                )}
+              </p>
             </div>
           </div>
 
@@ -937,7 +1045,13 @@ export function AdminDashboard() {
             </div>
             <div>
               <p className="text-[11px] font-medium text-slate-500">Approved</p>
-              <p className="text-xl font-bold text-emerald-600">{stats.approved}</p>
+              <p className="text-xl font-bold text-emerald-600">
+                {loading && registrations.length === 0 ? (
+                  <span className="inline-block w-10 h-6 bg-emerald-100 animate-pulse rounded" />
+                ) : (
+                  stats.approved
+                )}
+              </p>
             </div>
           </div>
 
@@ -947,7 +1061,13 @@ export function AdminDashboard() {
             </div>
             <div>
               <p className="text-[11px] font-medium text-slate-500">Rejected</p>
-              <p className="text-xl font-bold text-red-600">{stats.rejected}</p>
+              <p className="text-xl font-bold text-red-600">
+                {loading && registrations.length === 0 ? (
+                  <span className="inline-block w-10 h-6 bg-red-100 animate-pulse rounded" />
+                ) : (
+                  stats.rejected
+                )}
+              </p>
             </div>
           </div>
         </div>
@@ -972,11 +1092,11 @@ export function AdminDashboard() {
               {/* Refresh Button */}
               <button
                 onClick={fetchRegistrations}
-                disabled={loading}
+                disabled={isRefreshing && registrations.length === 0}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 transition-colors"
                 title="Refresh application data"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin text-navy" : ""}`} />
                 Refresh
               </button>
 
@@ -1102,7 +1222,7 @@ export function AdminDashboard() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
-                {loading ? (
+                {loading && registrations.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="py-12 text-center text-slate-500">
                       <RefreshCw className="h-6 w-6 animate-spin mx-auto text-navy mb-2" />
@@ -1205,7 +1325,7 @@ export function AdminDashboard() {
                           </button>
 
                           <button
-                            onClick={() => setEditingApp({ ...app })}
+                            onClick={() => openEditApp(app)}
                             className="p-1.5 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-md transition-colors"
                             title="Edit Candidate Application"
                           >
